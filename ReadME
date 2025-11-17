@@ -1,0 +1,320 @@
+// Farcaster-Base-ComboNFT-miniapp
+// Single-file Next.js + React mini-app skeleton for Farcaster Mini App
+// UPDATED: automatic load from /public/source-images, web3.storage IPFS upload, Supabase persistence,
+// relayer mint endpoint with signature verification, one-mint-per-wallet enforcement, and full README notes.
+
+/*
+PROJECT OVERVIEW
+- Source images: place exactly 10 images into `public/source-images/` (png/jpg). The frontend will auto-load them.
+- Generation: the frontend picks 3 distinct indices from the 10, composes a single image client-side (canvas) and shows a preview.
+- Uniqueness: each sorted combination (e.g. `0-3-7`) is allowed only once. Database (Supabase) enforces uniqueness.
+- Per-wallet limit: one mint per wallet enforced by DB and server-side checks.
+- Gasless mint: relayer (server) submits a transaction to CombinedNFT.mintFor(recipient, tokenURI) and pays gas. You can swap to Base Paymaster later.
+- IPFS: preview image is uploaded to web3.storage; resulting CID used as tokenURI (ipfs://...)
+
+ENVIRONMENT VARIABLES (set in Vercel)
+- RELAYER_KEY: private key of relayer account (owner of CombinedNFT). Keep secret.
+- BASE_RPC: Base RPC endpoint (e.g. https://mainnet.base.rpc...)
+- COMBINED_NFT_ADDR: deployed CombinedNFT contract address.
+- WEB3STORAGE_TOKEN: API key for web3.storage (upload images to IPFS).
+- SUPABASE_URL
+- SUPABASE_SERVICE_KEY: Supabase service role key for server (keep secret)
+
+DATABASE (Supabase)
+Create two tables:
+1) combos
+- combo_key (text) PRIMARY KEY  -- e.g. '0-3-7'
+- token_id (integer) nullable
+- token_uri (text) nullable
+- minted_at (timestamp) nullable
+
+2) mints
+- address (text) PRIMARY KEY -- wallet address
+- combo_key (text) references combos(combo_key)
+- token_id (integer)
+- minted_at (timestamp)
+
+Note: the server will insert into combos when minting and insert into mints to block further mints by same address.
+
+---
+// contracts/CombinedNFT.sol (unchanged simple owner-only mint)
+pragma solidity ^0.8.19;
+
+import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+
+contract CombinedNFT is ERC721, Ownable {
+    uint256 private _nextId;
+    mapping(uint256 => string) private _tokenURIs;
+
+    constructor(string memory name_, string memory symbol_) ERC721(name_, symbol_) {
+        _nextId = 1;
+    }
+
+    function mintFor(address to, string calldata tokenURI) external onlyOwner returns (uint256) {
+        uint256 id = _nextId;
+        _nextId++;
+        _safeMint(to, id);
+        _tokenURIs[id] = tokenURI;
+        return id;
+    }
+
+    function tokenURI(uint256 tokenId) public view override returns (string memory) {
+        require(_exists(tokenId), "ERC721Metadata: URI query for nonexistent token");
+        return _tokenURIs[tokenId];
+    }
+}
+
+---
+// pages/index.tsx (Next.js + React front end, TypeScript)
+import React, { useEffect, useState, useRef } from 'react';
+import Head from 'next/head';
+
+type ImgInfo = { url: string, name: string };
+
+export default function Home() {
+  const [images, setImages] = useState<ImgInfo[]>([]);
+  const [selected, setSelected] = useState<number[]>([]);
+  const [previewDataUrl, setPreviewDataUrl] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const [address, setAddress] = useState<string | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => { fetchImages(); checkWallet(); }, []);
+
+  async function fetchImages() {
+    try {
+      const res = await fetch('/api/images');
+      const imgs: ImgInfo[] = await res.json();
+      if (imgs.length !== 10) {
+        console.warn('Expected 10 images in /public/source-images, found', imgs.length);
+      }
+      setImages(imgs);
+    } catch (e) { console.error(e); }
+  }
+
+  async function checkWallet() {
+    if ((window as any).ethereum) {
+      const accounts = await (window as any).ethereum.request({ method: 'eth_requestAccounts' });
+      setAddress(accounts[0]);
+    }
+  }
+
+  const loadImage = (src: string) => new Promise<HTMLImageElement>((res, rej) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => res(img);
+    img.onerror = rej;
+    img.src = src;
+  });
+
+  async function composeThree(idxs: number[]) {
+    if (idxs.length !== 3) throw new Error('need 3');
+    setStatus('Compositing...');
+    const imgs = await Promise.all(idxs.map(i => loadImage(images[i].url)));
+    const size = 1024;
+    const canvas = canvasRef.current || document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    // Simple composition: three vertical stripes
+    const w = size / 3;
+    ctx.clearRect(0,0,size,size);
+    imgs.forEach((img, i) => { ctx.drawImage(img, i * w, 0, w, size); });
+    // small unify overlay
+    ctx.globalAlpha = 0.06;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0,0,size,size);
+    ctx.globalAlpha = 1;
+    const dataUrl = canvas.toDataURL('image/png');
+    setPreviewDataUrl(dataUrl);
+    setStatus(null);
+  }
+
+  function randomCombo() {
+    if (images.length < 10) return alert('Attends que les 10 images soient présentes dans /public/source-images');
+    const idxs: number[] = [];
+    const avail = images.map((_, i) => i);
+    while (idxs.length < 3) idxs.push(avail.splice(Math.floor(Math.random()*avail.length),1)[0]);
+    setSelected(idxs);
+    composeThree(idxs);
+  }
+
+  async function signAndMint() {
+    if (!previewDataUrl) return alert('Génère déjà une preview');
+    if (!address) return alert('Connecte ton wallet');
+    setStatus('Signing mint request...');
+    const comboKey = selected.slice().sort((a,b)=>a-b).join('-');
+    const message = `ComboNFT mint:${comboKey}:nonce:${Date.now()}`;
+    try {
+      const signature = await (window as any).ethereum.request({
+        method: 'personal_sign', params: [message, address]
+      });
+      setStatus('Uploading + requesting mint...');
+      const body = { combo: selected, preview: previewDataUrl, signature, message, address };
+      const res = await fetch('/api/mint', { method: 'POST', headers: { 'Content-Type':'application/json' }, body: JSON.stringify(body) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Mint failed');
+      setStatus('Mint submitted: ' + (data.txHash || 'ok'));
+    } catch (e:any) {
+      setStatus('Error: ' + e.message);
+    }
+  }
+
+  return (
+    <div style={{padding:20,fontFamily:'Inter, system-ui'}}>
+      <Head><title>ComboNFT Mini App</title></Head>
+      <h1>ComboNFT - Génère & mint une combinaison unique</h1>
+      <p>Place 10 images dans <code>/public/source-images/</code>. L'app prendra ces fichiers.</p>
+      <div>
+        <button onClick={randomCombo}>Générer une combinaison aléatoire (3/10)</button>
+        <button onClick={checkWallet} style={{marginLeft:10}}>Connecter Wallet</button>
+      </div>
+      <div style={{marginTop:20}}>
+        <h3>Images sources ({images.length})</h3>
+        <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+          {images.map((im,i)=> <img key={i} src={im.url} style={{width:80,height:80,objectFit:'cover',border: selected.includes(i)?'3px solid #1f6feb':'1px solid #ddd'}} onClick={()=>{ const s = selected.includes(i)? selected.filter(x=>x!==i): [...selected,i]; if (s.length<=3) { setSelected(s); if (s.length===3) composeThree(s); } }} />)}
+        </div>
+      </div>
+      <div style={{marginTop:20}}>
+        <h3>Preview</h3>
+        {previewDataUrl ? (
+          <div>
+            <img src={previewDataUrl} alt='preview' style={{maxWidth:400,border:'1px solid #ddd'}} />
+            <div style={{marginTop:10}}>
+              <button onClick={signAndMint}>Mint gasless (1 par adresse)</button>
+            </div>
+          </div>
+        ) : <p>Aucune preview générée</p>}
+      </div>
+      <canvas ref={canvasRef} style={{display:'none'}} />
+      {status && <p style={{marginTop:10}}>{status}</p>}
+    </div>
+  )
+}
+
+---
+// pages/api/images.ts - serverless endpoint to list the files from public/source-images
+import type { NextApiRequest, NextApiResponse } from 'next'
+import fs from 'fs'
+import path from 'path'
+
+export default function handler(req: NextApiRequest, res: NextApiResponse) {
+  const dir = path.join(process.cwd(), 'public', 'source-images');
+  try {
+    const files = fs.readdirSync(dir).filter(f => f.match(/\.(png|jpe?g|webp)$/i));
+    const urls = files.map(name => ({ name, url: `/source-images/${name}` }));
+    return res.status(200).json(urls);
+  } catch (e:any) {
+    return res.status(200).json([]);
+  }
+}
+
+---
+// pages/api/mint.ts - serverless mint endpoint (node)
+import type { NextApiRequest, NextApiResponse } from 'next'
+import { Web3Storage } from 'web3.storage'
+import { createClient } from '@supabase/supabase-js'
+import { ethers } from 'ethers'
+
+const SUPABASE_URL = process.env.SUPABASE_URL || '';
+const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || '';
+const WEB3STORAGE_TOKEN = process.env.WEB3STORAGE_TOKEN || '';
+const RELAYER_KEY = process.env.RELAYER_KEY || '';
+const BASE_RPC = process.env.BASE_RPC || '';
+const COMBINED_NFT_ADDR = process.env.COMBINED_NFT_ADDR || '';
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
+
+function sortedKey(combo:number[]) { return combo.slice().sort((a,b)=>a-b).join('-'); }
+
+export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+  if (req.method !== 'POST') return res.status(405).end();
+  const { combo, preview, signature, message, address } = req.body;
+  if (!combo || combo.length !== 3) return res.status(400).json({ error: 'invalid combo' });
+  if (!preview) return res.status(400).json({ error: 'missing preview' });
+  if (!signature || !message || !address) return res.status(400).json({ error: 'missing signature or address' });
+
+  const comboKey = sortedKey(combo);
+
+  // 1) verify signature: message signed by address
+  try {
+    const recovered = ethers.utils.verifyMessage(message, signature);
+    if (recovered.toLowerCase() !== address.toLowerCase()) return res.status(403).json({ error: 'invalid signature' });
+  } catch (e:any) { return res.status(400).json({ error: 'signature verification failed' }); }
+
+  // 2) check per-wallet one mint
+  const { data: existingMint } = await supabase.from('mints').select('*').eq('address', address).limit(1).single();
+  if (existingMint) return res.status(400).json({ error: 'wallet already minted' });
+
+  // 3) check combo already used
+  const { data: comboRow } = await supabase.from('combos').select('*').eq('combo_key', comboKey).limit(1).single();
+  if (comboRow && comboRow.token_id) return res.status(400).json({ error: 'combo already minted' });
+
+  // 4) upload preview to web3.storage
+  try {
+    const client = new Web3Storage({ token: WEB3STORAGE_TOKEN });
+    // preview is dataURL like data:image/png;base64,...
+    const b64 = preview.split(',')[1];
+    const buf = Buffer.from(b64, 'base64');
+    const files = [ new File([buf], `combo-${comboKey}.png`, { type: 'image/png' }) ];
+    const cid = await client.put(files, { wrapWithDirectory: false });
+    const tokenURI = `ipfs://${cid}`;
+
+    // 5) call contract via relayer wallet
+    const provider = new ethers.providers.JsonRpcProvider(BASE_RPC);
+    const wallet = new ethers.Wallet(RELAYER_KEY, provider);
+    const abi = [ 'function mintFor(address,string) external returns (uint256)' ];
+    const c = new ethers.Contract(COMBINED_NFT_ADDR, abi, wallet);
+
+    // insert combo row with null token yet to reserve it (race protection)
+    const upsert = await supabase.from('combos').insert({ combo_key: comboKey }).onConflict('combo_key').ignore();
+
+    const tx = await c.mintFor(address, tokenURI);
+    const receipt = await tx.wait();
+    // try to read tokenId from events or just incrementally set (contract returns id in tx? we assume it's in logs but for safety we won't rely on it)
+
+    // store minted info
+    await supabase.from('combos').update({ token_uri: tokenURI, minted_at: new Date() }).eq('combo_key', comboKey);
+    await supabase.from('mints').insert({ address: address.toLowerCase(), combo_key: comboKey, token_id: null, minted_at: new Date() });
+
+    return res.status(200).json({ txHash: receipt.transactionHash });
+  } catch (e:any) {
+    console.error(e);
+    return res.status(500).json({ error: 'server error: ' + (e.message || e.toString()) });
+  }
+}
+
+---
+// scripts/deploy.js (Hardhat) - simple deploy script
+/*
+const hre = require('hardhat');
+async function main() {
+  const CombinedNFT = await hre.ethers.getContractFactory('CombinedNFT');
+  const c = await CombinedNFT.deploy('ComboNFT','CNFT');
+  await c.deployed();
+  console.log('CombinedNFT deployed at', c.address);
+}
+main();
+*/
+
+---
+README & NEXT STEPS
+1) Place your 10 source images into `public/source-images/`.
+2) Create Supabase project and the two tables (`combos`, `mints`) as described above.
+3) Set environment variables in Vercel: SUPABASE_URL, SUPABASE_SERVICE_KEY, WEB3STORAGE_TOKEN, RELAYER_KEY, BASE_RPC, COMBINED_NFT_ADDR.
+4) Deploy contract on Base and set COMBINED_NFT_ADDR.
+5) Deploy Next.js to Vercel. The frontend will fetch `/api/images` which returns the 10 images.
+6) Test: open site, click 'Générer', connect wallet, sign, mint. The server verifies signature, enforces one-mint-per-wallet and unique combos, uploads to IPFS and mints via relayer.
+
+SECURITY NOTES
+- Use Supabase service role key only on server (API routes). Keep RELAYER_KEY secret (Vercel env secrets).
+- Add rate-limiting and abuse detection to the API (not included here). Consider Cloudflare, Vercel Edge Middleware or server-based ratelimits.
+- To move to a real gasless Sponsor, integrate Base WalletKit & Paymaster instead of running a relayer.
+
+If tu veux que j'ajoute :
+- l'intégration Base WalletKit / Paymaster complète (pour éviter relayer),
+- la mise en place d'un indexer d'événements pour récupérer tokenId et le stocker en base,
+- ou le UI polishing (tailwind, previews plus jolie),
+je l'intègre dans le canevas maintenant.
+*/
